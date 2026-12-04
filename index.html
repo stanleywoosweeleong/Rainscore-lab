@@ -634,7 +634,7 @@ const I18N = {
     notRanked:(n,mx)=>`仅 ${n}/${mx} 天 · 暂不排名`,
     resExport:"导出结果 Excel",
     srvOk:(day,hm,n)=>`🤖 自动数据：${day} ${hm} 已更新（${n} 个果园）`, srvToday:"今天",
-    srvPartial:(day,hm,ok,n)=>`⚠ 自动数据：${day} ${hm} 已运行，但只有 ${ok}/${n} 个果园完整更新——其余照常手动更新或用开车模式`,
+    srvPartial:(day,hm,n,list)=>`⚠ 自动数据：${day} ${hm} 已更新 ${n} 个果园，但 ${list} 今天的数据还没齐（来源发布较晚）——下次自动运行会补上，急用可手动更新`,
     srvFailed:(day,hm,n)=>`⚠ 自动数据：${day} ${hm} 已运行但抓取失败（0/${n} 个果园更新）——照常手动更新或用开车模式`,
     srvStale:(d)=>`⚠ 自动数据已 ${d} 天没更新——每日自动抓取可能停了，可手动更新或用开车模式`,
     srvErr:"⚠ 读不到自动数据（离线或文件不存在）——照常手动更新",
@@ -719,7 +719,7 @@ const I18N = {
     notRanked:(n,mx)=>`only ${n}/${mx} days · not ranked yet`,
     resExport:"Export results to Excel",
     srvOk:(day,hm,n)=>`🤖 Auto-collected ${day} ${hm} (${n} orchards)`, srvToday:"today",
-    srvPartial:(day,hm,ok,n)=>`⚠ Auto data: job ran ${day} ${hm}, but only ${ok}/${n} orchards fully updated — fetch the rest by hand or use drive mode`,
+    srvPartial:(day,hm,n,list)=>`⚠ Auto data: updated ${day} ${hm} for ${n} orchards, but ${list} not in yet for today (published late at the source) — the next run fills it in; update by hand if you need it now`,
     srvFailed:(day,hm,n)=>`⚠ Auto data: job ran ${day} ${hm} but collection failed (0/${n} orchards updated) — update by hand or use drive mode`,
     srvStale:(d)=>`⚠ Auto data is ${d} day(s) old — the daily job may have stopped; update by hand or use drive mode`,
     srvErr:"⚠ Couldn't load auto data (offline or file missing) — update by hand as usual",
@@ -804,7 +804,7 @@ const I18N = {
     notRanked:(n,mx)=>`hanya ${n}/${mx} hari · belum diberi kedudukan`,
     resExport:"Eksport hasil ke Excel",
     srvOk:(day,hm,n)=>`🤖 Data auto: ${day} ${hm} dikemas kini (${n} dusun)`, srvToday:"hari ini",
-    srvPartial:(day,hm,ok,n)=>`⚠ Data auto: tugasan berjalan ${day} ${hm}, tetapi hanya ${ok}/${n} dusun dikemas kini sepenuhnya — ambil yang lain secara manual atau guna mod memandu`,
+    srvPartial:(day,hm,n,list)=>`⚠ Data auto: ${day} ${hm} dikemas kini untuk ${n} dusun, tetapi ${list} belum lengkap untuk hari ini (lewat diterbitkan di sumber) — larian seterusnya akan melengkapkannya; kemas kini secara manual jika perlu sekarang`,
     srvFailed:(day,hm,n)=>`⚠ Data auto: tugasan berjalan ${day} ${hm} tetapi kutipan gagal (0/${n} dusun dikemas kini) — kemas kini secara manual atau guna mod memandu`,
     srvStale:(d)=>`⚠ Data auto sudah ${d} hari tidak dikemas kini — tugasan harian mungkin terhenti; kemas kini secara manual atau guna mod memandu`,
     srvErr:"⚠ Data auto tidak dapat dimuatkan (luar talian atau fail tiada) — kemas kini secara manual seperti biasa",
@@ -2877,14 +2877,20 @@ function mergeServerData(d){
   // matched = orchards the file knows; fresh = those where EVERY source (all models +
   // ERA5) succeeded on the collector's run day. "generatedAt" only says when the job
   // ran — fresh says whether it actually got the data. The banner must tell the two apart.
-  let matched = 0, fresh = 0;
+  let matched = 0, fresh = 0, any = 0;
   const runDay = d.today;
+  // Per-source count of orchards refreshed by this run, so a single late model reads as
+  // "CMA not in yet", not as the whole run failing.
+  const SOURCES = [...MODEL_POOL.map(m=>m.key), "__actual"];
+  const srcOk = Object.fromEntries(SOURCES.map(k=>[k,0]));
   for(const loc of state.locations){
     const sf = d.farms[farmKey(loc.lat, loc.lon)];
     if(!sf) continue;
     if(Object.keys(sf.f||{}).length || Object.keys(sf.a||{}).length) matched++;
     const ok = sf.ok||{};
-    if(runDay && ok.__actual===runDay && MODEL_POOL.every(m => ok[m.key]===runDay)) fresh++;
+    if(runDay && SOURCES.every(k => ok[k]===runDay)) fresh++;
+    if(runDay && SOURCES.some(k => ok[k]===runDay)) any++;
+    if(runDay) for(const k of SOURCES) if(ok[k]===runDay) srcOk[k]++;
     const recs = state.records[loc.id] || (state.records[loc.id] = {});
     for(const day in (sf.f||{})){
       for(const k in sf.f[day]){
@@ -2904,7 +2910,8 @@ function mergeServerData(d){
     for(const k in (sf.ok||{})) if(sf.ok[k]===today && d.today===today) locFc[k] = today;
   }
   save();
-  return { status:"ok", at:d.generatedAt, farms:Object.keys(d.farms).length, matched, fresh, failed:d.failed||0 };
+  const lagging = SOURCES.filter(k => srcOk[k] < matched).map(k => ({ k, ok:srcOk[k] }));
+  return { status:"ok", at:d.generatedAt, farms:Object.keys(d.farms).length, matched, fresh, any, lagging, failed:d.failed||0 };
 }
 /* Plain-language line about the server data's age — shown under the sync status and in
    the results card, so a stalled daily job is visible instead of silently stale. */
@@ -2919,9 +2926,13 @@ function serverNote(){
   const hm = new Intl.DateTimeFormat("en-GB",{timeZone:TZ,hour:"2-digit",minute:"2-digit"}).format(at);
   const day = ymd(at)===todayYMD() ? t.srvToday : shortDate(ymd(at));
   // The job RAN at `at`; whether it got the data is a separate question. A run where
-  // every orchard failed must not read as "auto-collected".
-  if(s.matched>0 && s.fresh===0) return t.srvFailed(day, hm, s.matched);
-  if(s.fresh < s.matched || s.failed>0) return t.srvPartial(day, hm, s.fresh, s.matched);
+  // nothing came back must not read as "auto-collected". A run where only some sources
+  // are behind (typically one model published late upstream) names those sources.
+  if(s.matched>0 && !(s.any>0)) return t.srvFailed(day, hm, s.matched);
+  if(s.lagging && s.lagging.length){
+    const list = s.lagging.map(x => `${x.k==="__actual"?"ERA5":modelLabel(x.k)} (${x.ok}/${s.matched})`).join(t.listSep||", ");
+    return t.srvPartial(day, hm, s.matched, list);
+  }
   return t.srvOk(day, hm, s.matched);
 }
 
