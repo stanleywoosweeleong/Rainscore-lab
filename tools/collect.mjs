@@ -15,7 +15,8 @@
    [[name, lat, lon, region], ...].
 
    Exit code 1 (→ GitHub emails the repo owner) when more than FAIL_LIMIT of orchards
-   failed — AFTER writing whatever did succeed. Loud failure, no silent stale data. */
+   failed — AFTER writing whatever did succeed. Loud failure, no silent stale data.
+   A single model missing (published late upstream) is only a warning; see the end. */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -181,7 +182,28 @@ const lines = Object.keys(out.farms).sort().map(k=>`${JSON.stringify(k)}:${JSON.
 const head = JSON.stringify({ ...out, farms: undefined }).slice(0, -1);
 writeFileSync(OUT, `${head},"farms":{\n${lines.join(",\n")}\n}}\n`);
 console.log(`\nWrote ${OUT}: ${points.size} orchards, ${failures.length} with problems.`);
-if(failures.length > points.size*FAIL_LIMIT){
-  console.error(`::error::${failures.length}/${points.size} orchards failed — data file written with what succeeded.`);
+
+/* ---------- decide: fail, warn, or pass ----------
+   One model publishing late (e.g. CMA missing today at every orchard) is a warning,
+   not a failure: the other models and ERA5 are fine, and the app already shows that
+   model as not refreshed. An orchard counts as FAILED only when something worse went
+   wrong there: the forecast request itself failed, ERA5 failed or is stale, or two or
+   more models are missing. The run fails when more than FAIL_LIMIT of orchards failed
+   — so two models down everywhere, or ERA5 down, still fails loudly. */
+const modelKeys = new Set(MODEL_POOL.map(m=>m.key));
+const missingByModel = {};
+let hard = 0;
+for(const fl of failures){
+  const missing = fl.errors.filter(e=>modelKeys.has(e));
+  for(const k of missing) missingByModel[k] = (missingByModel[k]||0) + 1;
+  if(missing.length >= 2 || fl.errors.length > missing.length) hard++;
+}
+for(const [k, c] of Object.entries(missingByModel)){
+  if(c > points.size*FAIL_LIMIT)
+    console.log(`::warning::Model "${k}" had no data for ${today} at ${c}/${points.size} orchards — probably published late upstream. Other models and ERA5 were stored; the next run fills it in.`);
+}
+console.log(`Hard failures: ${hard}/${points.size} (limit ${Math.floor(points.size*FAIL_LIMIT)}).`);
+if(hard > points.size*FAIL_LIMIT){
+  console.error(`::error::${hard}/${points.size} orchards failed (forecast request, ERA5, or 2+ models missing) — data file written with what succeeded.`);
   process.exit(1);
 }
